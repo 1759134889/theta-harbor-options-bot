@@ -30,7 +30,7 @@
 // outside the repo), POLL_SEC, ONCE=1 for a single cycle, DRY_RUN=1 to plan
 // without sending orders. Keys are never logged or committed.
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -53,13 +53,35 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const statePath = resolve(process.env.BOT_STATE || resolve(dirname(fileURLToPath(import.meta.url)), '..', '.bot-state.json'));
 function loadState() {
   if (existsSync(statePath)) {
-    try { return JSON.parse(readFileSync(statePath, 'utf8')); } catch { /* fall through */ }
+    // Fail stop on a corrupt state file: silently resetting would re-open
+    // every tranche and reuse order tags. A human must inspect it first.
+    return JSON.parse(readFileSync(statePath, 'utf8'));
   }
   return { seq: Math.floor(Date.now() / 1000), tranches: {}, halted: false, cleaned: false };
 }
 function saveState(state) {
   mkdirSync(dirname(statePath), { recursive: true });
-  writeFileSync(statePath, JSON.stringify(state, null, 2));
+  const tmp = `${statePath}.tmp`;
+  writeFileSync(tmp, JSON.stringify(state, null, 2));
+  renameSync(tmp, statePath); // atomic on the same filesystem
+}
+function acquireLock() {
+  const lockPath = `${statePath}.lock`;
+  mkdirSync(dirname(lockPath), { recursive: true });
+  try {
+    const fd = openSync(lockPath, 'wx');
+    writeFileSync(fd, String(process.pid));
+    return lockPath;
+  } catch {
+    const holder = existsSync(lockPath) ? readFileSync(lockPath, 'utf8').trim() : '?';
+    try { process.kill(Number(holder), 0); throw new Error(`another bot instance holds the lock (pid ${holder})`); }
+    catch (err) {
+      if (err.message.includes('another bot')) throw err;
+      // Stale lock from a dead process: take it over.
+      writeFileSync(lockPath, String(process.pid));
+      return lockPath;
+    }
+  }
 }
 
 // ------------------------------------------------------------------ api ----
@@ -166,6 +188,8 @@ function usSessionOpen(now = new Date()) {
   }).formatToParts(now);
   const get = (t) => parts.find((p) => p.type === t)?.value;
   if (['Sat', 'Sun'].includes(get('weekday'))) return false;
+  const dateKey = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(now);
+  if (['2026-12-25', '2027-01-01', '2027-01-18'].includes(dateKey)) return false; // NYSE holidays
   const mins = Number(get('hour')) * 60 + Number(get('minute'));
   return mins >= 9 * 60 + 35 && mins <= 15 * 60 + 55;
 }
@@ -205,9 +229,10 @@ const TRANCHES = [
 ];
 
 // ------------------------------------------------------------ order flow ---
-function nextTag(state, commit8) {
-  state.seq += 1;
-  return `mf1.${commit8}.${state.seq}`;
+function nextTag(ctx) {
+  ctx.state.seq += 1;
+  saveState(ctx.state); // persist before sending: a crash must never reuse a tag
+  return `mf1.${ctx.commit8}.${ctx.state.seq}`;
 }
 
 async function sendOrder(ctx, order) {
@@ -256,10 +281,20 @@ function planDeribit(tranche, rows) {
     if (spreadFrac(leg.quote) > cap) return { wait: `${leg.quote.symbol} spread ${(spreadFrac(leg.quote) * 100).toFixed(1)}% > ${cap * 100}%` };
   }
   // Credit at the touch, per coin, and the defined worst case.
+  if (!(longPut.strike < shortPut.strike && longCall.strike > shortCall.strike)) {
+    return { wait: 'wing strike not strictly outside short strike' };
+  }
+  if (Math.abs(shortPut.strike / spot - (1 - tranche.putOff)) > 0.02
+      || Math.abs(shortCall.strike / spot - (1 + tranche.callOff)) > 0.02) {
+    return { wait: 'listed strikes too far from target offsets' };
+  }
   const credit = (shortPut.bid - longPut.ask) + (shortCall.bid - longCall.ask);
   const putWidth = shortPut.strike - longPut.strike;
   const callWidth = longCall.strike - shortCall.strike;
   const maxLoss = Math.max(putWidth, callWidth) - credit;
+  if (maxLoss * Number(tranche.qty) > 750) {
+    return { wait: `tranche max loss ${(maxLoss * Number(tranche.qty)).toFixed(0)} over $750 cap` };
+  }
   if (credit < 0.16 * Math.max(putWidth, callWidth)) {
     return { wait: `credit ${credit.toFixed(1)} too thin vs width ${Math.max(putWidth, callWidth)}` };
   }
@@ -279,7 +314,7 @@ async function openDeribit(ctx, tranche, rows) {
     // touch comes to us, saving most of the spread versus a market order.
     const limit = roundToIncrement(leg.quote.mid, increment, leg.side === 'buy' ? 'up' : 'down');
     const res = await sendOrder(ctx, {
-      client_order_id: nextTag(ctx.state, ctx.commit8),
+      client_order_id: nextTag(ctx),
       symbol: leg.quote.symbol,
       asset_class: 'option',
       side: leg.side,
@@ -318,7 +353,7 @@ async function openUs(ctx, tranche) {
   let creditPerContract = 0;
   for (const leg of legs) {
     const res = await sendOrder(ctx, {
-      client_order_id: nextTag(ctx.state, ctx.commit8),
+      client_order_id: nextTag(ctx),
       symbol: leg.symbol,
       asset_class: 'option',
       side: leg.side,
@@ -327,14 +362,16 @@ async function openUs(ctx, tranche) {
       time_in_force: 'day',
     });
     const o = res.json?.order;
-    if (o?.avg_fill_price) {
+    const filled = Number(o?.filled_qty ?? 0) >= Number(tranche.qty);
+    if (o?.avg_fill_price && filled) {
       creditPerContract += (leg.side === 'sell' ? 1 : -1) * Number(o.avg_fill_price);
     }
-    placed.push({ role: leg.role, symbol: leg.symbol, side: leg.side, orderId: o?.id ?? null });
+    if (!filled) log(`${tranche.id}: leg ${leg.symbol} not filled (HTTP ${res.status} status=${o?.status ?? 'refused'})`);
+    placed.push({ role: leg.role, symbol: leg.symbol, side: leg.side, orderId: o?.id ?? null, filled, fillPrice: filled ? Number(o.avg_fill_price) : null });
     await sleep(400);
   }
   ctx.state.tranches[tranche.id] = {
-    status: 'open', venue: 'us', underlying: tranche.underlying, expiry,
+    status: placed.every((l) => l.filled) ? 'open' : 'working', venue: 'us', underlying: tranche.underlying, expiry,
     qty: tranche.qty, spotAtOpen: spot, creditPerContract,
     shortPutStrike: shortPutK, shortCallStrike: shortCallK,
     legs: placed, openedAt: new Date().toISOString(), concedeStep: 0,
@@ -345,11 +382,17 @@ async function openUs(ctx, tranche) {
 // ------------------------------------------------------- position mgmt -----
 async function getPositions(ctx) {
   const res = await api(ctx.key, 'GET', '/v1/positions');
-  return res.json?.items ?? [];
+  if (res.status !== 200 || !Array.isArray(res.json?.items)) {
+    throw new Error(`positions HTTP ${res.status}: ${res.text.slice(0, 200)}`);
+  }
+  return res.json.items;
 }
 async function getAccount(ctx) {
   const res = await api(ctx.key, 'GET', '/v1/account');
-  return res.json ?? {};
+  if (res.status !== 200 || res.json?.equity == null) {
+    throw new Error(`account HTTP ${res.status}: ${res.text.slice(0, 200)}`);
+  }
+  return res.json;
 }
 async function getOrder(ctx, id) {
   const res = await api(ctx.key, 'GET', `/v1/orders/${id}`);
@@ -360,19 +403,55 @@ async function getOrder(ctx, id) {
 // market, so every tranche is fully on within ~2 hours of its first quote
 // while most legs still fill inside the spread.
 async function concedeWorking(ctx, tranche, rec, rows) {
+  if (rec.venue === 'us') {
+    // Retry unfilled US legs at market while the session is open; a refused
+    // wing must never leave a filled short naked and forgotten.
+    if (!usSessionOpen()) return;
+    for (const leg of rec.legs) {
+      if (leg.filled) continue;
+      const order = leg.orderId ? await getOrder(ctx, leg.orderId) : null;
+      if (Number(order?.filled_qty ?? 0) >= Number(rec.qty)) {
+        leg.filled = true; leg.fillPrice = Number(order.avg_fill_price); continue;
+      }
+      const remaining = Number(rec.qty) - Number(order?.filled_qty ?? 0);
+      const res = await sendOrder(ctx, {
+        client_order_id: nextTag(ctx), symbol: leg.symbol, asset_class: 'option',
+        side: leg.side, type: 'market', qty: String(Math.round(remaining)), time_in_force: 'day',
+      });
+      leg.orderId = res.json?.order?.id ?? leg.orderId;
+      if (Number(res.json?.order?.filled_qty ?? 0) >= remaining) {
+        leg.filled = true; leg.fillPrice = Number(res.json.order.avg_fill_price);
+      }
+      await sleep(400);
+    }
+    if (rec.legs.every((l) => l.filled)) { rec.status = 'open'; log(`${tranche.id}: US condor fully filled`); }
+    saveState(ctx.state);
+    return;
+  }
   const ageMin = (Date.now() - Date.parse(rec.openedAt)) / 60000;
   const step = ageMin > 100 ? 2 : ageMin > 40 ? 1 : 0;
-  let allFilled = true;
+  let sentReplacement = false;
   for (const leg of rec.legs) {
     if (leg.filled) continue;
     const order = leg.orderId ? await getOrder(ctx, leg.orderId) : null;
-    const filledQty = Number(order?.filled_qty ?? 0);
-    if (order && filledQty >= Number(rec.qty)) { leg.filled = true; leg.fillPrice = Number(order.avg_fill_price); continue; }
-    allFilled = false;
-    if (step <= rec.concedeStep) continue;
+    let filledQty = Number(order?.filled_qty ?? 0);
+    if (filledQty >= Number(rec.qty)) { leg.filled = true; leg.fillPrice = Number(order.avg_fill_price); continue; }
+    // Step 2 (market) retries every cycle until filled; step 1 once.
+    if (step === 0 || (step === 1 && rec.concedeStep >= 1)) continue;
     const quote = rows.get(leg.symbol);
-    if (!quote) continue;
-    if (leg.orderId && !ctx.dryRun) await api(ctx.key, 'DELETE', `/v1/orders/${leg.orderId}`);
+    if (!quote) continue; // no quote: do not consume the step
+    if (leg.orderId && !ctx.dryRun) {
+      const del = await api(ctx.key, 'DELETE', `/v1/orders/${leg.orderId}`);
+      const after = await getOrder(ctx, leg.orderId);
+      filledQty = Number(after?.filled_qty ?? filledQty);
+      if (filledQty >= Number(rec.qty)) { leg.filled = true; leg.fillPrice = Number(after.avg_fill_price); continue; }
+      if (del.status >= 400 && after && !['cancelled', 'filled', 'expired', 'rejected'].includes(after.status)) {
+        log(`${tranche.id}: cancel of ${leg.symbol} unconfirmed (HTTP ${del.status}, status=${after.status}); waiting`);
+        continue;
+      }
+    }
+    const remaining = Number(rec.qty) - filledQty;
+    if (remaining <= 0) { leg.filled = true; continue; }
     const increment = rec.underlying === 'BTC' ? 5 : 0.2;
     let orderReq;
     if (step >= 2) {
@@ -385,20 +464,22 @@ async function concedeWorking(ctx, tranche, rec, rows) {
         time_in_force: 'gtc',
       };
     }
+    const qtyText = remaining.toFixed(rec.underlying === 'BTC' ? 2 : 1);
     const res = await sendOrder(ctx, {
-      client_order_id: nextTag(ctx.state, ctx.commit8),
-      symbol: leg.symbol, asset_class: 'option', side: leg.side, qty: rec.qty,
+      client_order_id: nextTag(ctx),
+      symbol: leg.symbol, asset_class: 'option', side: leg.side, qty: qtyText,
       time_in_force: 'day', ...orderReq,
     });
+    sentReplacement = true;
     leg.orderId = res.json?.order?.id ?? null;
-    if (Number(res.json?.order?.filled_qty ?? 0) >= Number(rec.qty)) {
+    if (filledQty + Number(res.json?.order?.filled_qty ?? 0) >= Number(rec.qty)) {
       leg.filled = true;
       leg.fillPrice = Number(res.json.order.avg_fill_price);
     }
     await sleep(400);
   }
-  rec.concedeStep = Math.max(rec.concedeStep, step);
-  if (allFilled || rec.legs.every((l) => l.filled)) {
+  if (sentReplacement) rec.concedeStep = Math.max(rec.concedeStep, step);
+  if (rec.legs.every((l) => l.filled)) {
     rec.status = 'open';
     const credit = rec.legs.reduce((sum, l) => sum + (l.side === 'sell' ? 1 : -1) * (l.fillPrice ?? 0), 0);
     if (credit > 0) rec.creditPerCoin = credit;
@@ -409,33 +490,45 @@ async function concedeWorking(ctx, tranche, rec, rows) {
 
 async function closeTranche(ctx, tranche, rec, positions, reason) {
   log(`${tranche.id}: closing (${reason})`);
-  // Cancel any working entry orders first so nothing re-opens behind us.
   for (const leg of rec.legs) {
     if (leg.orderId && !leg.filled && !ctx.dryRun) {
       await api(ctx.key, 'DELETE', `/v1/orders/${leg.orderId}`).catch(() => {});
     }
   }
-  const bySymbol = new Map(positions.map((p) => [p.symbol, p]));
-  for (const leg of rec.legs) {
-    const pos = bySymbol.get(leg.symbol);
+  // Short legs first: never sell the protective wing while a short is open.
+  const ordered = [...rec.legs].sort((a, b) => (a.side === 'sell' ? 0 : 1) - (b.side === 'sell' ? 0 : 1));
+  let allClosed = true;
+  for (const leg of ordered) {
+    const fresh = ctx.dryRun ? positions : await getPositions(ctx);
+    const pos = fresh.find((x) => x.symbol === leg.symbol);
     if (!pos || Number(pos.qty) === 0) continue;
-    const qty = Math.abs(Number(pos.qty));
-    // A tranche may share a symbol with another tranche; only close our qty.
-    const closeQty = Math.min(qty, Number(rec.qty));
-    await sendOrder(ctx, {
-      client_order_id: nextTag(ctx.state, ctx.commit8),
+    // Only close this tranche's share, in the direction that reduces the
+    // net position; a shared symbol keeps the other tranche's share.
+    const closeQty = Math.min(Math.abs(Number(pos.qty)), Number(rec.qty));
+    const res = await sendOrder(ctx, {
+      client_order_id: nextTag(ctx),
       symbol: leg.symbol, asset_class: 'option',
       side: Number(pos.qty) > 0 ? 'sell' : 'buy',
       type: 'market',
       qty: rec.venue === 'us' ? String(Math.round(closeQty)) : closeQty.toFixed(rec.underlying === 'BTC' ? 2 : 1),
       time_in_force: 'day',
     });
+    if (Number(res.json?.order?.filled_qty ?? 0) < closeQty - 1e-9) {
+      log(`${tranche.id}: close of ${leg.symbol} not fully filled; will retry next cycle`);
+      allClosed = false;
+    }
     await sleep(400);
   }
-  rec.status = 'closed';
-  rec.closedAt = new Date().toISOString();
-  rec.closeReason = reason;
+  if (allClosed) {
+    rec.status = 'closed';
+    rec.closedAt = new Date().toISOString();
+    rec.closeReason = reason;
+  } else {
+    rec.status = 'open'; // stays managed; risk/cleanup paths retry the close
+    rec.closeReason = `${reason} (retrying)`;
+  }
   saveState(ctx.state);
+  return allClosed;
 }
 
 // Current cost to buy a Deribit condor back, per coin, at the touch.
@@ -457,19 +550,19 @@ async function riskManage(ctx, rows, positions) {
       const any = [...rows.values()].find((r) => r.underlying === rec.underlying && r.expiry === rec.expiry);
       const spot = any?.spot;
       if (spot && (spot < rec.shortPutStrike * 0.985 || spot > rec.shortCallStrike * 1.015)) {
-        await closeTranche(ctx, tranche, rec, positions, `short strike breached, spot=${spot}`);
+        await closeTranche(ctx, tranche, rec, await getPositions(ctx), `short strike breached, spot=${spot}`);
         continue;
       }
       const buyback = condorBuyback(rec, rows);
       if (buyback !== null && rec.creditPerCoin > 0 && buyback < 0.35 * rec.creditPerCoin
           && Date.now() < RACE_END - 6 * 3600e3) {
-        await closeTranche(ctx, tranche, rec, positions, `take profit buyback=${buyback.toFixed(1)} credit=${rec.creditPerCoin.toFixed(1)}`);
+        await closeTranche(ctx, tranche, rec, await getPositions(ctx), `take profit buyback=${buyback.toFixed(1)} credit=${rec.creditPerCoin.toFixed(1)}`);
       }
     } else if (usSessionOpen()) {
       try {
         const spot = await usSpot(rec.underlying);
         if (spot < rec.shortPutStrike * 0.985 || spot > rec.shortCallStrike * 1.015) {
-          await closeTranche(ctx, tranche, rec, positions, `short strike breached, spot=${spot}`);
+          await closeTranche(ctx, tranche, rec, await getPositions(ctx), `short strike breached, spot=${spot}`);
         }
       } catch (err) { log(`${tranche.id}: spot check failed ${err.message}`); }
     }
@@ -479,7 +572,7 @@ async function riskManage(ctx, rows, positions) {
 // ----------------------------------------------------------------- cycle ---
 async function cycle(ctx) {
   const account = await getAccount(ctx);
-  const equity = Number(account.equity ?? START_EQUITY);
+  const equity = Number(account.equity);
   const positions = await getPositions(ctx);
   log(`equity=${equity.toFixed(2)} cash=${account.cash} positions=${positions.length} ` +
     positions.map((p) => `${p.symbol}:${p.qty}@${p.mark_price ?? '-'}`).join(' '));
@@ -498,12 +591,25 @@ async function cycle(ctx) {
       }
     }
     if (Date.now() > CLEANUP_AFTER && !ctx.state.cleaned) {
+      // Close any orphan option positions (e.g. legs from an earlier bot
+      // version) so the account truly ends flat; US legs wait for a session.
+      for (const pos of await getPositions(ctx)) {
+        const isUs = /^[A-Z]{1,6}\d{6}[CP]\d{8}$/.test(pos.symbol);
+        if (isUs && !usSessionOpen()) continue;
+        await sendOrder(ctx, {
+          client_order_id: nextTag(ctx), symbol: pos.symbol, asset_class: 'option',
+          side: Number(pos.qty) > 0 ? 'sell' : 'buy', type: 'market',
+          qty: String(Math.abs(Number(pos.qty))), time_in_force: 'day',
+        });
+        await sleep(400);
+      }
       const left = await getPositions(ctx);
       if (left.length === 0) { ctx.state.cleaned = true; saveState(ctx.state); log('account flat, bot done'); }
     }
     return;
   }
 
+  if (Date.now() > RACE_END) return; // hold through the deadline mark; cleanup closes later
   const rows = await deribitBook().catch((err) => { log(`deribit book failed: ${err.message}`); return new Map(); });
 
   for (const tranche of TRANCHES) {
@@ -512,7 +618,6 @@ async function cycle(ctx) {
   }
   await riskManage(ctx, rows, await getPositions(ctx));
 
-  if (Date.now() > RACE_END) return; // no new risk after the deadline
   for (const tranche of TRANCHES) {
     if (ctx.state.tranches[tranche.id]) continue;
     if (tranche.notBefore && Date.now() < Date.parse(tranche.notBefore)) continue;
@@ -534,6 +639,7 @@ async function main() {
     state: loadState(),
     dryRun: process.env.DRY_RUN === '1',
   };
+  if (!ctx.dryRun) acquireLock();
   const pollSec = Math.max(30, Number(process.env.POLL_SEC ?? '300'));
   log(`Theta Harbor bot starting commit8=${commit8} dryRun=${ctx.dryRun} state=${statePath}`);
   while (true) {
