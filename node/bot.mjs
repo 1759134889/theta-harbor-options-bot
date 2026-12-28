@@ -396,6 +396,7 @@ async function getAccount(ctx) {
 }
 async function getOrder(ctx, id) {
   const res = await api(ctx.key, 'GET', `/v1/orders/${id}`);
+  if (res.status !== 200) throw new Error(`order ${id} HTTP ${res.status}`);
   return res.json?.order ?? res.json ?? null;
 }
 
@@ -410,16 +411,18 @@ async function concedeWorking(ctx, tranche, rec, rows) {
     for (const leg of rec.legs) {
       if (leg.filled) continue;
       const order = leg.orderId ? await getOrder(ctx, leg.orderId) : null;
-      if (Number(order?.filled_qty ?? 0) >= Number(rec.qty)) {
+      const totalFilled = (leg.baseFilledQty ?? 0) + Number(order?.filled_qty ?? 0);
+      if (totalFilled >= Number(rec.qty)) {
         leg.filled = true; leg.fillPrice = Number(order.avg_fill_price); continue;
       }
-      const remaining = Number(rec.qty) - Number(order?.filled_qty ?? 0);
+      leg.baseFilledQty = totalFilled;
+      const remaining = Number(rec.qty) - totalFilled;
       const res = await sendOrder(ctx, {
         client_order_id: nextTag(ctx), symbol: leg.symbol, asset_class: 'option',
         side: leg.side, type: 'market', qty: String(Math.round(remaining)), time_in_force: 'day',
       });
-      leg.orderId = res.json?.order?.id ?? leg.orderId;
-      if (Number(res.json?.order?.filled_qty ?? 0) >= remaining) {
+      leg.orderId = res.json?.order?.id ?? null;
+      if ((leg.baseFilledQty ?? 0) + Number(res.json?.order?.filled_qty ?? 0) >= Number(rec.qty)) {
         leg.filled = true; leg.fillPrice = Number(res.json.order.avg_fill_price);
       }
       await sleep(400);
@@ -434,7 +437,7 @@ async function concedeWorking(ctx, tranche, rec, rows) {
   for (const leg of rec.legs) {
     if (leg.filled) continue;
     const order = leg.orderId ? await getOrder(ctx, leg.orderId) : null;
-    let filledQty = Number(order?.filled_qty ?? 0);
+    let filledQty = (leg.baseFilledQty ?? 0) + Number(order?.filled_qty ?? 0);
     if (filledQty >= Number(rec.qty)) { leg.filled = true; leg.fillPrice = Number(order.avg_fill_price); continue; }
     // Step 2 (market) retries every cycle until filled; step 1 once.
     if (step === 0 || (step === 1 && rec.concedeStep >= 1)) continue;
@@ -443,13 +446,14 @@ async function concedeWorking(ctx, tranche, rec, rows) {
     if (leg.orderId && !ctx.dryRun) {
       const del = await api(ctx.key, 'DELETE', `/v1/orders/${leg.orderId}`);
       const after = await getOrder(ctx, leg.orderId);
-      filledQty = Number(after?.filled_qty ?? filledQty);
+      filledQty = (leg.baseFilledQty ?? 0) + Number(after?.filled_qty ?? 0);
       if (filledQty >= Number(rec.qty)) { leg.filled = true; leg.fillPrice = Number(after.avg_fill_price); continue; }
       if (del.status >= 400 && after && !['cancelled', 'filled', 'expired', 'rejected'].includes(after.status)) {
         log(`${tranche.id}: cancel of ${leg.symbol} unconfirmed (HTTP ${del.status}, status=${after.status}); waiting`);
         continue;
       }
     }
+    leg.baseFilledQty = filledQty;
     const remaining = Number(rec.qty) - filledQty;
     if (remaining <= 0) { leg.filled = true; continue; }
     const increment = rec.underlying === 'BTC' ? 5 : 0.2;
@@ -493,6 +497,14 @@ async function closeTranche(ctx, tranche, rec, positions, reason) {
   for (const leg of rec.legs) {
     if (leg.orderId && !leg.filled && !ctx.dryRun) {
       await api(ctx.key, 'DELETE', `/v1/orders/${leg.orderId}`).catch(() => {});
+      const after = await getOrder(ctx, leg.orderId).catch(() => null);
+      if (after && !['cancelled', 'filled', 'expired', 'rejected'].includes(after.status)) {
+        log(`${tranche.id}: entry order for ${leg.symbol} still ${after.status}; postponing close`);
+        rec.closeReason = `${reason} (waiting on cancel)`;
+        saveState(ctx.state);
+        return false;
+      }
+      if (Number(after?.filled_qty ?? 0) > 0) leg.filled = true;
     }
   }
   // Short legs first: never sell the protective wing while a short is open.
@@ -516,6 +528,7 @@ async function closeTranche(ctx, tranche, rec, positions, reason) {
     if (Number(res.json?.order?.filled_qty ?? 0) < closeQty - 1e-9) {
       log(`${tranche.id}: close of ${leg.symbol} not fully filled; will retry next cycle`);
       allClosed = false;
+      if (leg.side === 'sell') break; // never sell the wing while its short is still open
     }
     await sleep(400);
   }
